@@ -96,12 +96,19 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/out"
-          tar --exclude=.git --exclude=.github --exclude=video --exclude='*.mp4' --exclude='*.pdf' --exclude='*.png' -cf "$RUNNER_TEMP/scout.tar" .
+          # Program files only: these releases are public, so the project notes, docs and test logs stay in the private repo
+          SKIP=(--exclude=.git --exclude=.github --exclude=.gitignore --exclude=video --exclude='*.mp4' --exclude='*.pdf' --exclude='*.png'
+                --exclude=./STATUS.md --exclude=./README.md --exclude=./docs --exclude=./polaris-box/README.md --exclude=./polaris-box/tests
+                --exclude='test_*.py')
+          tar "${SKIP[@]}" -cf "$RUNNER_TEMP/scout.tar" .                                   # the image (needs image/ to build)
           U="scout-update-$V.tar.gz"
-          gzip -9 -c "$RUNNER_TEMP/scout.tar" > "$RUNNER_TEMP/out/$U"
+          tar "${SKIP[@]}" --exclude=./image -czf "$RUNNER_TEMP/out/$U" .                    # the update package
           (cd "$RUNNER_TEMP/out" && sha256sum "$U" | tee "$U.sha256")
-          tar -tzf "$RUNNER_TEMP/out/$U" | grep -qx './VERSION'
-          tar -tzf "$RUNNER_TEMP/out/$U" | grep -qx './feed/out/scoutfeed'
+          tar -tzf "$RUNNER_TEMP/out/$U" > "$RUNNER_TEMP/list"
+          grep -qx './VERSION' "$RUNNER_TEMP/list" && grep -qx './feed/out/scoutfeed' "$RUNNER_TEMP/list" && grep -qx './install.sh' "$RUNNER_TEMP/list"
+          tar -tf "$RUNNER_TEMP/scout.tar" >> "$RUNNER_TEMP/list"
+          if grep -E '(^|/)(STATUS\.md|README\.md|docs/|tests/)' "$RUNNER_TEMP/list"; then echo "Notes or docs got into a public file"; exit 1; fi
+          echo "$(grep -c . "$RUNNER_TEMP/list") files packed"
           mv "$RUNNER_TEMP/scout.tar" image/scout.tar
           ls -la "$RUNNER_TEMP/out"
 
