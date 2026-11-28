@@ -1,0 +1,178 @@
+name: Build Scout
+run-name: "Scout ${{ inputs.version || 'next version' }}${{ inputs.image && ' (image + update)' || ' (update only)' }}"
+
+# Builds Scout from the private source repo (cryder820/scout, read with a read-only deploy key) and posts it here:
+#   scout-update-<version>.tar.gz   the update package boxes install with Update in Box & settings > Software
+#   scout-<version>.img.xz          the ready-to-flash card (Raspberry Pi Imager > Use custom, or Balena Etcher)
+# Actions > Build Scout > Run workflow. It comes out as a pre-release: boxes only offer the release marked Latest,
+# so test it on one box first (sudo scout-update image-N), then mark it Latest (or tick "latest" here).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version name (empty = the next image-N)"
+        required: false
+        default: ""
+      image:
+        description: "Also build the flashable image (about 40 minutes; off = update package only, a few minutes)"
+        type: boolean
+        default: true
+      latest:
+        description: "Mark it Latest straight away (every box will offer it)"
+        type: boolean
+        default: false
+      ref:
+        description: "Source branch or commit"
+        required: false
+        default: main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: scout-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Get the Scout source (private repo, read-only key)
+        uses: actions/checkout@v4
+        with:
+          repository: cryder820/scout
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+
+      - name: Version
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "$WANT" ]; then V="$WANT"; else
+            N=$(gh release list -R "$GITHUB_REPOSITORY" -L 100 --json tagName -q '.[].tagName' | sed -n 's/^image-\([0-9]\+\)$/\1/p' | sort -n | tail -1)
+            V="image-$(( ${N:-16} + 1 ))"
+          fi
+          [[ "$V" =~ ^image-[0-9]+$ ]] || { echo "Version must look like image-17"; exit 1; }
+          echo "$V" > VERSION
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "source=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Building $V from cryder820/scout $(git rev-parse --short HEAD)"
+
+      # The program feed player (feed/): OMT receiver (libomtnet, C#) + VMX codec (libvmx, C++) + the player, built
+      # for the Pi (linux-arm64) into feed/out, which install.sh copies to /opt/scout-feed. The OMT libraries are
+      # pinned to the versions tested on a Pi 5 on Nov 27 2026 (59.9 fps of a vMix 1080p59.94 feed, about 35%).
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build the program feed player (OMT) for the Pi
+        env:
+          OMTNET_SHA: 27aa7ee00ec7cf237a83911c7f9a13e260941e0f
+          VMX_SHA: 31724bb96530325a989bc157c8e07538d6f1c4db
+          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+        run: |
+          set -euo pipefail
+          OMT="$RUNNER_TEMP/omt"; mkdir -p "$OMT"
+          for r in libomtnet:$OMTNET_SHA libvmx:$VMX_SHA; do
+            name=${r%%:*}; sha=${r##*:}
+            git -C "$OMT" init -q "$name" && git -C "$OMT/$name" fetch -q --depth 1 "https://github.com/openmediatransport/$name.git" "$sha" && git -C "$OMT/$name" checkout -q FETCH_HEAD
+          done
+          dotnet build "$OMT/libomtnet/libomtnet.csproj" -c Release -nologo -v q
+          sudo apt-get install -y clang g++-aarch64-linux-gnu
+          (cd "$OMT/libvmx/build" && clang++ --target=aarch64-linux-gnu -O3 -std=c++17 -fdeclspec -fPIC -shared -Wl,-rpath,'$ORIGIN' \
+             ../src/vmxcodec_arm.cpp ../src/vmxcodec.cpp -o libvmx.so)
+          file "$OMT/libvmx/build/libvmx.so" | grep -q "ARM aarch64"
+          dotnet publish feed/scoutfeed.csproj -c Release -r linux-arm64 --self-contained true -p:OmtDir="$OMT" -o feed/out -nologo -v q
+          test -x feed/out/scoutfeed && test -f feed/out/libvmx.so
+
+      - name: Pack the Scout files (image + update package)
+        id: pack
+        env:
+          V: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          tar --exclude=.git --exclude=.github --exclude=video --exclude='*.mp4' --exclude='*.pdf' --exclude='*.png' -cf "$RUNNER_TEMP/scout.tar" .
+          U="scout-update-$V.tar.gz"
+          gzip -9 -c "$RUNNER_TEMP/scout.tar" > "$RUNNER_TEMP/out/$U"
+          (cd "$RUNNER_TEMP/out" && sha256sum "$U" | tee "$U.sha256")
+          tar -tzf "$RUNNER_TEMP/out/$U" | grep -qx './VERSION'
+          tar -tzf "$RUNNER_TEMP/out/$U" | grep -qx './feed/out/scoutfeed'
+          mv "$RUNNER_TEMP/scout.tar" image/scout.tar
+          ls -la "$RUNNER_TEMP/out"
+
+      - name: Install Packer and qemu
+        if: ${{ inputs.image }}
+        run: |
+          curl -fsSL https://apt.releases.hashicorp.com/gpg | sudo gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/hashicorp.list
+          sudo apt-get update
+          sudo apt-get install -y packer zerofree xz-utils
+          echo "CACHE_KEY=$(grep iso_checksum image/scout.pkr.hcl | tr -dc 'a-f0-9')" >> "$GITHUB_ENV"
+
+      - name: Cache the Raspberry Pi OS download
+        if: ${{ inputs.image }}
+        uses: actions/cache@v4
+        with:
+          path: /tmp/packer_cache
+          key: rpios-${{ env.CACHE_KEY }}
+
+      - name: Build the image (Raspberry Pi OS Lite + Scout)
+        if: ${{ inputs.image }}
+        working-directory: image
+        env:
+          PACKER_CACHE_DIR: /tmp/packer_cache
+          PACKER_GITHUB_API_TOKEN: ${{ github.token }}
+        run: |
+          sudo -E packer init scout.pkr.hcl
+          sudo -E packer build scout.pkr.hcl
+
+      - name: Shrink and compress the image
+        id: img
+        if: ${{ inputs.image }}
+        working-directory: image/output-scout
+        env:
+          V: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          device="$(sudo losetup --partscan --show --find image)"
+          sudo mkdir -p /mnt/scout && sudo mount "${device}p2" /mnt/scout
+          echo "companion=$(sudo cat /mnt/scout/opt/companion/BUILD 2>/dev/null | tr -d '\r\n')" >> "$GITHUB_OUTPUT"
+          sudo ls /mnt/scout/opt/polaris-box /mnt/scout/opt/scout-home /mnt/scout/opt/scout-oled /mnt/scout/opt/scout-cards /mnt/scout/opt/scout-screen
+          sudo test -x /mnt/scout/opt/scout-feed/scoutfeed && sudo test -f /mnt/scout/opt/scout-feed/libvmx.so   # the feed player made it in
+          sudo test -x /mnt/scout/usr/local/sbin/scout-update                                                   # and the updater
+          test "$(sudo cat /mnt/scout/etc/scout-version)" = "$V"
+          sudo umount /mnt/scout
+          sudo zerofree "${device}p2"
+          sudo losetup --detach "$device"
+          NAME="scout-${V}.img"
+          sudo mv image "$NAME" && sudo xz -T0 -6 "$NAME"
+          sudo chown -R "$(id -u):$(id -g)" .
+          sha256sum "$NAME.xz" | tee "$NAME.xz.sha256"
+          mv "$NAME.xz" "$NAME.xz.sha256" "$RUNNER_TEMP/out/"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.v.outputs.version }}
+          SRC: ${{ steps.v.outputs.source }}
+          COMPANION: ${{ steps.img.outputs.companion }}
+          LATEST: ${{ inputs.latest }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          if [ "$LATEST" = true ]; then FLAG="--latest"; else FLAG="--prerelease"; fi
+          if [ "$IMAGE" = true ]; then
+            FLASH="- **New card:** download \`scout-$V.img.xz\` and flash it with Raspberry Pi Imager (Use custom) or Balena Etcher. No settings needed. On first start the box names itself scout-XXXX; open http://scout-XXXX.local/ and rename it in Box & settings.
+          - Companion ${COMPANION:-(version not found)}"
+          else
+            FLASH="- Update package only (no flashable image in this release)."
+          fi
+          gh release create "$V" "$RUNNER_TEMP"/out/* -R "$GITHUB_REPOSITORY" $FLAG --title "Scout $V" --notes "Scout for a Raspberry Pi 4 or 5, built from source commit $SRC on $(date -u +%Y-%m-%d).
+
+          - **A box already running Scout:** Box & settings > Software > Update (only offered once this release is marked Latest), or on the box: \`sudo scout-update $V\`.
+          $FLASH"
