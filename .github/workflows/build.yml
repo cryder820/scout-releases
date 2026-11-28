@@ -98,7 +98,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/out"
           # Program files only: these releases are public, so the project notes, docs and test logs stay in the private repo
           SKIP=(--exclude=.git --exclude=.github --exclude=.gitignore --exclude=video --exclude='*.mp4' --exclude='*.pdf' --exclude='*.png'
-                --exclude=./STATUS.md --exclude=./README.md --exclude=./docs --exclude=./polaris-box/README.md --exclude=./polaris-box/tests
+                --exclude=./STATUS.md --exclude=README.md --exclude=./docs --exclude=./polaris-box/tests
                 --exclude='test_*.py')
           tar "${SKIP[@]}" -cf "$RUNNER_TEMP/scout.tar" .                                   # the image (needs image/ to build)
           U="scout-update-$V.tar.gz"
